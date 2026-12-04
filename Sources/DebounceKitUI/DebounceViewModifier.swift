@@ -9,72 +9,45 @@
 import SwiftUI
 
 private struct DebounceModifier<Value: Equatable>: ViewModifier {
+    let value: Value
+    let delay: Duration
+    let initial: Bool
+    let action: (Value, Value) -> Void
 
-    typealias Completion = (Value, Value) -> Void
-    typealias TaskType = Task<Void, Never>
+    /// Where the caller wants the pending task kept, so that it can cancel it. The modifier keeps it otherwise.
+    let parentTask: Binding<Task<Void, Never>?>?
+    @State private var internalTask: Task<Void, Never>?
 
-    private let value: Value
-    private let delay: Duration
-    private let initial: Bool
-    private let action: Completion
-
-    @Binding private var parentTask: TaskType?
-    @State private var internalTask: TaskType?
-    @State private var useParentTask: Bool
-
-    private var currentTask: Binding<TaskType?> {
-        Binding<TaskType?>(
-            get: {
-                if useParentTask { parentTask } else { internalTask }
-            },
-            set: {
-                if useParentTask { parentTask = $0 } else { internalTask = $0 }
-            }
-        )
-    }
-
-    init(
-        value: Value,
-        for dueTime: Duration,
-        task: Binding<TaskType?>?,
-        initial: Bool,
-        action: @escaping Completion
-    ) {
-
-        self.value = value
-        delay = dueTime
-        self.initial = initial
-        self.action = action
-
-        if let task {
-            _parentTask = task
-            useParentTask = true
-        } else {
-            _parentTask = .constant(nil)
-            useParentTask = false
-        }
+    private var currentTask: Binding<Task<Void, Never>?> {
+        parentTask ?? $internalTask
     }
 
     func body(content: Content) -> some View {
-        content.onChange(
-            of: value,
-            initial: initial
-        ) { oldValue, newValue in
-
-            currentTask.wrappedValue?.cancel()
-            currentTask.wrappedValue = Task {
-                try? await Task.sleep(for: delay)
-
-                guard !Task.isCancelled else { return }
-
-                action(oldValue, newValue)
-                currentTask.wrappedValue = nil
+        content
+            .onChange(of: value, initial: initial) { oldValue, newValue in
+                currentTask.wrappedValue?.cancel()
+                currentTask.wrappedValue = Task {
+                    do {
+                        try await Task.sleep(for: delay)
+                    } catch {
+                        return
+                    }
+                    action(oldValue, newValue)
+                    currentTask.wrappedValue = nil
+                }
             }
-        }
+            .onDisappear {
+                // A task the caller keeps is the caller's to cancel.
+                internalTask?.cancel()
+                internalTask = nil
+            }
     }
 }
 
 public extension View {
+    /// Calls `action` once `value` has stopped changing for `dueTime`.
+    ///
+    /// A pending action is dropped when the view disappears, unless you keep its task with `task`.
     func onChangeDebounced<Value: Equatable>(
         of value: Value,
         for dueTime: Duration,
@@ -86,10 +59,10 @@ public extension View {
         modifier(
             DebounceModifier(
                 value: value,
-                for: dueTime,
-                task: task,
+                delay: dueTime,
                 initial: initial,
-                action: action
+                action: action,
+                parentTask: task
             )
         )
     }
